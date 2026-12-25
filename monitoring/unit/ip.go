@@ -45,6 +45,13 @@ var (
 	userAgent = "curl/8.0.1"
 )
 
+// CloseIdleHTTPConnections drops idle pooled connections used for public IP
+// lookups so stale sockets are not reused after a dynamic-IP reconnect.
+func CloseIdleHTTPConnections() {
+	ipv4HTTPClient.CloseIdleConnections()
+	ipv6HTTPClient.CloseIdleConnections()
+}
+
 func GetIPv4Address() (string, error) {
 
 	webAPIs := []string{

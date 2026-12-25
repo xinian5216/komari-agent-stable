@@ -49,6 +49,11 @@
 9. Release / Docker / Snapshot 加入不可变资产守卫、校验和、真实迁移测试及供应链硬门禁。
 10. 删除仅监听不存在 `main` 分支的遗留 `build.yml`；所有第三方 GitHub Actions 固定到完整 commit
     SHA，并由 `supply-chain-ci` 自动拒绝浮动 tag 和缺失精确版本注释的引用。
+11. 优化动态 IP/NAT 断线重连：`ws.SafeConn` 与 WebSocket 会话新增 Ping/Pong 活性检测及读写超时
+    （`15s` Ping、`40s` Pong 读超时、`10s` 写超时，且 `Close()` 不再等待写锁），避免上游 NAT 切换导致连接
+    卡死在内核 TCP 重传超时；WS 重连成功后异步去重刷新一次 `basicInfo` 以尽快更新公网 IP；断线时清理
+    空闲 HTTP 连接池；POST fallback 的 `agent.report` 独立协程运行并使用 `10s` 超时，避免阻塞 WS 恢复。
+    v2 线协议与 CLI 参数保持完全兼容。
 
 ## 4. 兼容性边界
 

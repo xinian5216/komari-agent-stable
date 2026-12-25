@@ -12,20 +12,30 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
 	"github.com/komari-monitor/komari-agent/dnsresolver"
 	"github.com/komari-monitor/komari-agent/monitoring"
+	monitoringUnit "github.com/komari-monitor/komari-agent/monitoring/unit"
 	v2 "github.com/komari-monitor/komari-agent/protocol/v2"
 	"github.com/komari-monitor/komari-agent/utils"
 	"github.com/komari-monitor/komari-agent/ws"
 )
 
 var (
-	v2AckMu       sync.Mutex
-	v2AckEventIDs []string
-	v2SeenEvents  = make(map[string]time.Time)
+	v2AckMu               sync.Mutex
+	v2AckEventIDs         []string
+	v2SeenEvents          = make(map[string]time.Time)
+	basicInfoRefreshRunning atomic.Bool
+
+	wsHeartbeatInterval = 15 * time.Second
+	wsPongWait          = 40 * time.Second
+	wsWriteWait         = 10 * time.Second
+	postReportTimeout   = 10 * time.Second
+	postPullTimeout     = 35 * time.Second
+	updateBasicInfoFn   = UpdateBasicInfo
 )
 
 const (
@@ -50,10 +60,11 @@ func EstablishWebSocketConnection() {
 	reportInterval := time.Duration(interval * float64(time.Second))
 	nextReportAt := time.Now()
 
-	heartbeatTicker := time.NewTicker(30 * time.Second)
+	heartbeatTicker := time.NewTicker(wsHeartbeatInterval)
 	defer heartbeatTicker.Stop()
 
 	var readDone <-chan struct{}
+	hasConnectedOnce := false
 
 	for {
 		select {
@@ -72,6 +83,11 @@ func EstablishWebSocketConnection() {
 						done := make(chan struct{})
 						readDone = done
 						go handleWebSocketMessages(conn, done)
+						if hasConnectedOnce {
+							triggerBasicInfoRefresh()
+						}
+						hasConnectedOnce = true
+						nextReportAt = time.Now()
 						break
 					} else {
 						log.Println("Failed to connect to WebSocket:", err)
@@ -91,6 +107,11 @@ func EstablishWebSocketConnection() {
 					done := make(chan struct{})
 					readDone = done
 					go handleWebSocketMessages(conn, done)
+					if hasConnectedOnce {
+						triggerBasicInfoRefresh()
+					}
+					hasConnectedOnce = true
+					nextReportAt = time.Now()
 				}
 			}
 			if conn == nil || time.Now().Before(nextReportAt) {
@@ -105,6 +126,7 @@ func EstablishWebSocketConnection() {
 				conn.Close()
 				conn = nil // Mark connection as dead
 				readDone = nil
+				closeStaleHTTPConnections()
 				continue
 			}
 		case <-heartbeatTicker.C:
@@ -115,6 +137,7 @@ func EstablishWebSocketConnection() {
 					conn.Close()
 					conn = nil // Mark connection as dead
 					readDone = nil
+					closeStaleHTTPConnections()
 				}
 			}
 		case <-readDone:
@@ -124,7 +147,33 @@ func EstablishWebSocketConnection() {
 				conn = nil
 			}
 			readDone = nil
+			closeStaleHTTPConnections()
 		}
+	}
+}
+
+func triggerBasicInfoRefresh() {
+	if !basicInfoRefreshRunning.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer basicInfoRefreshRunning.Store(false)
+		updateBasicInfoFn()
+	}()
+}
+
+func closeStaleHTTPConnections() {
+	dnsresolver.CloseIdleHTTPConnections()
+	monitoringUnit.CloseIdleHTTPConnections()
+}
+
+func configureWebSocketLiveness(conn *ws.SafeConn) {
+	conn.SetWriteTimeout(wsWriteWait)
+	if wsPongWait > 0 {
+		_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		conn.SetPongHandler(func(string) error {
+			return conn.SetReadDeadline(time.Now().Add(wsPongWait))
+		})
 	}
 }
 
@@ -144,30 +193,47 @@ func runPostFallback(websocketEndpoint string, interval float64) (*ws.SafeConn, 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go runV2PullLoop(ctx)
+	go runV2ReportFallbackLoop(ctx, interval)
 
-	reportTicker := time.NewTicker(time.Duration(interval * float64(time.Second)))
-	defer reportTicker.Stop()
 	reconnectTicker := time.NewTicker(time.Duration(flags.ReconnectInterval) * time.Second)
 	defer reconnectTicker.Stop()
 
+	for range reconnectTicker.C {
+		conn, err := connectWebSocket(websocketEndpoint)
+		if err == nil {
+			return conn, nil
+		}
+		log.Println("POST fallback WebSocket recovery failed:", err)
+	}
+	return nil, context.Canceled
+}
+
+func runV2ReportFallbackLoop(ctx context.Context, interval float64) {
+	reportTicker := time.NewTicker(time.Duration(interval * float64(time.Second)))
+	defer reportTicker.Stop()
+
 	for {
 		select {
+		case <-ctx.Done():
+			return
 		case <-reportTicker.C:
 			reportID := fmt.Sprintf("report-%d", time.Now().UnixNano())
 			ackIDs := snapshotV2AckEventIDs()
-			resp, err := postV2Request(v2.BuildReportRequest(reportID, reportPayload(monitoring.GenerateReport()), ackIDs))
+			resp, err := postV2RequestWithTimeout(
+				ctx,
+				v2.BuildReportRequest(reportID, reportPayload(monitoring.GenerateReport()), ackIDs),
+				postReportTimeout,
+			)
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				log.Println("Failed to POST v2 report:", err)
+				closeStaleHTTPConnections()
 				continue
 			}
 			clearV2AckEventIDs(ackIDs)
 			processV2ResponseEvents(resp)
-		case <-reconnectTicker.C:
-			conn, err := connectWebSocket(websocketEndpoint)
-			if err == nil {
-				return conn, nil
-			}
-			log.Println("POST fallback WebSocket recovery failed:", err)
 		}
 	}
 }
@@ -185,12 +251,13 @@ func runV2PullLoop(ctx context.Context) {
 			"capabilities":  Capabilities(),
 			"ack_event_ids": ackIDs,
 		})
-		resp, err := postV2RequestContext(ctx, payload)
+		resp, err := postV2RequestWithTimeout(ctx, payload, postPullTimeout)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			log.Println("Failed to POST v2 pull:", err)
+			closeStaleHTTPConnections()
 			timer := time.NewTimer(time.Duration(flags.ReconnectInterval) * time.Second)
 			select {
 			case <-ctx.Done():
@@ -210,6 +277,13 @@ func postV2Request(payload []byte) (*v2.Response, error) {
 }
 
 func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, error) {
+	return postV2RequestWithTimeout(ctx, payload, postPullTimeout)
+}
+
+func postV2RequestWithTimeout(ctx context.Context, payload []byte, timeout time.Duration) (*v2.Response, error) {
+	if timeout <= 0 {
+		timeout = postPullTimeout
+	}
 	endpoint := strings.TrimSuffix(flags.Endpoint, "/") + "/api/clients/v2/rpc?token=" + flags.Token
 	body := payload
 	compressed := false
@@ -227,7 +301,7 @@ func postV2RequestContext(ctx context.Context, payload []byte) (*v2.Response, er
 	if compressed {
 		req.Header.Set("Content-Encoding", "gzip")
 	}
-	client := dnsresolver.GetHTTPClientWithPreference(35*time.Second, flags.PreferIPVersion)
+	client := dnsresolver.GetHTTPClientWithPreference(timeout, flags.PreferIPVersion)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -339,7 +413,9 @@ func connectWebSocket(websocketEndpoint string) (*ws.SafeConn, error) {
 		return nil, err
 	}
 
-	return ws.NewSafeConn(conn), nil
+	safeConn := ws.NewSafeConn(conn)
+	configureWebSocketLiveness(safeConn)
+	return safeConn, nil
 }
 
 func handleWebSocketMessages(conn *ws.SafeConn, done chan<- struct{}) {
@@ -349,6 +425,9 @@ func handleWebSocketMessages(conn *ws.SafeConn, done chan<- struct{}) {
 		if err != nil {
 			log.Println("WebSocket read error:", err)
 			return
+		}
+		if wsPongWait > 0 {
+			_ = conn.SetReadDeadline(time.Now().Add(wsPongWait))
 		}
 		var message v2.Request
 		err = json.Unmarshal(message_raw, &message)
