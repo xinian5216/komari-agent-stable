@@ -214,6 +214,22 @@ func getHTTPClient(timeout time.Duration, preferIPVersion string, forceHTTP2 boo
 	return client
 }
 
+// CloseIdleHTTPConnections closes idle pooled connections on all cached HTTP
+// clients so stale sockets left behind after a network/IP switch are dropped.
+func CloseIdleHTTPConnections() {
+	httpClientMu.Lock()
+	clients := make([]*http.Client, 0, len(httpClients))
+	for _, client := range httpClients {
+		if client != nil {
+			clients = append(clients, client)
+		}
+	}
+	httpClientMu.Unlock()
+	for _, client := range clients {
+		client.CloseIdleConnections()
+	}
+}
+
 // GetNetDialer 返回一个使用自定义DNS解析器的网络拨号器
 func GetNetDialer(timeout time.Duration) *net.Dialer {
 	if timeout <= 0 {
